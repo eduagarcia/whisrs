@@ -304,7 +304,11 @@ fn type_text_with_clear(
             if clear_line {
                 clear_line_best_effort(keyboard);
             }
-            type_lines(keyboard, text, gate, soft_breaks).context("failed to type text")
+            let res = type_lines(keyboard, text, gate, soft_breaks).context("failed to type text");
+            if let Err(e) = keyboard.finish_injection() {
+                warn!("failed to finish keyboard injection: {e:#}");
+            }
+            res
         },
     )?;
     Ok(typed.unwrap_or(Typed::StoppedAt(0)))
@@ -429,6 +433,23 @@ pub(crate) fn deliver_streaming_delta(
     })
 }
 
+/// Restore the host keymap (if the Wayland virtual keyboard switched to its
+/// synthetic keymap during streaming) once a streaming session finishes.
+pub(crate) fn finish_streaming_injection() {
+    let Some(keyboard_slot) = KEYBOARD.get() else {
+        return;
+    };
+    let Ok(mut keyboard_guard) = keyboard_slot.lock() else {
+        return;
+    };
+    if let Some(keyboard) = keyboard_guard.as_mut() {
+        keyboard.set_locks(physical_locks());
+        if let Err(e) = keyboard.finish_injection() {
+            warn!("failed to finish streaming keyboard injection: {e:#}");
+        }
+    }
+}
+
 /// Time streaming deliveries spend waiting on a held modifier (#154), shared
 /// with the pipeline's drain after stop. The drain timeout guards against a
 /// stuck typing task, not a user holding Alt: while a delta waits, the drain
@@ -517,9 +538,13 @@ fn paste_via_keyboard(
             if clear_line {
                 clear_line_best_effort(keyboard);
             }
-            keyboard
+            let res = keyboard
                 .send_combo(combo)
-                .context("failed to send paste combo")
+                .context("failed to send paste combo");
+            if let Err(e) = keyboard.finish_injection() {
+                warn!("failed to finish keyboard injection: {e:#}");
+            }
+            res
         },
     )?;
     Ok(match sent {
@@ -2074,6 +2099,8 @@ mod tests {
         combos: Arc<StdMutex<Vec<Vec<evdev::Key>>>>,
         /// Every `set_locks` call, in order.
         locks: Arc<StdMutex<Vec<xkb_type::Locks>>>,
+        /// Number of `finish_injection` calls.
+        finishes: Arc<StdMutex<usize>>,
         events: Arc<StdMutex<Vec<&'static str>>>,
         fail_typing: bool,
     }
@@ -2119,6 +2146,11 @@ mod tests {
 
         fn set_locks(&mut self, locks: xkb_type::Locks) {
             self.locks.lock().unwrap().push(locks);
+        }
+
+        fn finish_injection(&mut self) -> anyhow::Result<()> {
+            *self.finishes.lock().unwrap() += 1;
+            Ok(())
         }
     }
 
@@ -2312,7 +2344,11 @@ mod tests {
         PHYSICAL_LOCKS.with(|locks| locks.set(num_on));
         let clipboard = Arc::new(ScriptedClipboard::new(&[Some("original"), Some("texto")]));
         let keyboard = MockKeyboard::default();
-        let (locks, events) = (Arc::clone(&keyboard.locks), Arc::clone(&keyboard.events));
+        let (locks, events, finishes) = (
+            Arc::clone(&keyboard.locks),
+            Arc::clone(&keyboard.events),
+            Arc::clone(&keyboard.finishes),
+        );
 
         let result = inject(
             keyboard, clipboard, "texto", /* paste = */ true,
@@ -2323,6 +2359,7 @@ mod tests {
         assert_eq!(result.unwrap(), Injection::Delivered);
         assert_eq!(*locks.lock().unwrap(), vec![num_on]);
         assert_eq!(*events.lock().unwrap(), vec!["combo"]);
+        assert_eq!(*finishes.lock().unwrap(), 1);
     }
 
     #[test]

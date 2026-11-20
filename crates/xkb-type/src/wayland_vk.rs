@@ -71,13 +71,15 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::ControlFlow;
+use std::os::unix::fs::FileExt as _;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -748,12 +750,189 @@ fn plan_vk_keys(
         .collect()
 }
 
-/// State threaded through the Wayland event queue. The two protocol objects
-/// (`ZwpVirtualKeyboardManagerV1` / `ZwpVirtualKeyboardV1`) have no events, so
-/// their `Dispatch` impls are empty; the only real work happens in the
-/// registry/seat handlers (which we also ignore — globals come from the
-/// `GlobalList`).
-struct State;
+/// Maximum keymap size we will read from `wl_keyboard.keymap` (4 MiB).
+const MAX_HOST_KEYMAP_SIZE: u32 = 4 * 1024 * 1024;
+
+/// True when `bytes` is our own synthetic keymap produced by
+/// [`build_keymap_string`]. Used to avoid replacing the captured real-keyboard
+/// keymap when the compositor echoes our synthetic keymap back on `wl_keyboard`.
+pub(crate) fn is_synthetic_whisrs_keymap(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"xkb_keycodes \"whisrs\"";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
+/// Bitmask for a named modifier in `keymap`, or `None` if absent.
+fn mod_mask(keymap: &xkb::Keymap, name: &str) -> Option<u32> {
+    let idx = keymap.mod_get_index(name);
+    (idx != xkb::MOD_INVALID && idx < 32).then_some(1u32 << idx)
+}
+
+/// Expected level-0 keysym for a key sent in [`KeyInjector::send_combo`],
+/// taken from our stock-`us` base/permanent key tables.
+fn expected_combo_keysym(key: evdev::Key) -> Option<u32> {
+    let xkb_kc = u32::from(key.code()) + EVDEV_XKB_OFFSET;
+    if let Some(base) = base_keys().into_iter().find(|b| b.keycode == xkb_kc) {
+        let sym = xkb::keysym_from_name(base.keysym_name, xkb::KEYSYM_NO_FLAGS);
+        if sym != xkb::keysyms::KEY_NoSymbol.into() {
+            return Some(sym.raw());
+        }
+    }
+    if let Some(&(_, l0, _)) = PERMANENT_ASCII_KEYS.iter().find(|&&(kc, _, _)| kc == xkb_kc) {
+        let sym = xkb::keysym_from_name(l0, xkb::KEYSYM_NO_FLAGS);
+        if sym != xkb::keysyms::KEY_NoSymbol.into() {
+            return Some(sym.raw());
+        }
+    }
+    None
+}
+
+/// The compositor's active seat keymap, captured from `wl_keyboard.keymap`.
+///
+/// # Why we mirror the host keymap on the virtual keyboard
+///
+/// On Hyprland (verified on v0.57.0: `CSeatManager::setKeyboard` ->
+/// `updateActiveKeyboardData` -> `CWLKeyboardResource::sendKeymap`), switching
+/// the active keyboard from our virtual keyboard back to the user's physical
+/// keyboard calls `sendKeymap` **without** sending `wl_keyboard.modifiers`
+/// afterwards. `sendKeymap` skips the broadcast only when the new keyboard's
+/// V1 keymap string is byte-for-byte identical to the last one sent
+/// (`keymap == m_lastKeymap`).
+///
+/// When our virtual keyboard carries a different synthetic `"whisrs"` keymap,
+/// the very first non-modifier key the user presses on their physical keyboard
+/// triggers a bare `wl_keyboard.keymap` event. Every Wayland client rebuilds
+/// its `xkb_state` from scratch on `wl_keyboard.keymap`, zeroing `locked`
+/// (turning Num Lock off for the client) while the compositor's physical
+/// keyboard still has Num Lock on — forcing the user to press Num Lock twice
+/// to turn it back on.
+///
+/// Uploading the exact keymap received from `wl_keyboard.keymap` for combos
+/// (Ctrl+V, Ctrl+Shift+V, Ctrl+A, Ctrl+K, ...) keeps the virtual keyboard's
+/// compiled V1 keymap byte-identical to the physical keyboard's, so neither
+/// the paste nor the user's next physical keystroke ever emits a
+/// `wl_keyboard.keymap` event (and IMEs like fcitx5 also see no keymap
+/// change). When `type_text` temporarily needs the synthetic keymap,
+/// [`WaylandVkKeyboard::finish_injection`] restores the host keymap followed
+/// immediately by `modifiers(0, 0, locked, 0)` so the client stays synced.
+#[derive(Clone, Debug)]
+pub(crate) struct HostKeymap {
+    /// Raw keymap text without trailing NUL.
+    text: Vec<u8>,
+    /// Monotonically increasing version bumped whenever `text` changes.
+    version: u64,
+    ctrl_mask: u32,
+    shift_mask: u32,
+    num_lock_mask: u32,
+    caps_lock_mask: u32,
+    /// Precomputed level-0 keysym (`xkb_keycode -> raw keysym`) for every
+    /// keycode in `base_keys()` and `PERMANENT_ASCII_KEYS`. Stored as plain
+    /// data so `HostKeymap` is `Send` without holding raw `xkb_keymap` pointers.
+    level0_syms: HashMap<u32, u32>,
+}
+
+impl HostKeymap {
+    pub(crate) fn from_bytes(bytes: Vec<u8>, version: u64) -> Option<Self> {
+        let text_str = std::str::from_utf8(&bytes).ok()?;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            text_str.to_string(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+
+        let ctrl_mask = mod_mask(&keymap, "Control")?;
+        let shift_mask = mod_mask(&keymap, "Shift")?;
+        let num_lock_mask = mod_mask(&keymap, "Mod2").unwrap_or(NUM_LOCK_MOD_MASK);
+        let caps_lock_mask = mod_mask(&keymap, "Lock").unwrap_or(CAPS_LOCK_MOD_MASK);
+
+        let state = xkb::State::new(&keymap);
+        let mut level0_syms = HashMap::new();
+        for b in base_keys() {
+            let sym = state.key_get_one_sym(xkb::Keycode::new(b.keycode));
+            level0_syms.insert(b.keycode, sym.raw());
+        }
+        for &(kc, _, _) in PERMANENT_ASCII_KEYS {
+            let sym = state.key_get_one_sym(xkb::Keycode::new(kc));
+            level0_syms.insert(kc, sym.raw());
+        }
+
+        Some(Self {
+            text: bytes,
+            version,
+            ctrl_mask,
+            shift_mask,
+            num_lock_mask,
+            caps_lock_mask,
+            level0_syms,
+        })
+    }
+
+    /// True if every non-modifier key in `real_keys` resolves in this host
+    /// keymap (at group 0, level 0) to the same keysym it has on stock `us`
+    /// (e.g. `KEY_V` -> `v`, `KEY_ENTER` -> `Return`). Layouts like `us`,
+    /// `us(intl)`, `br`, `de`, `es`, `pt`, `gb` return `true`; layouts that
+    /// move combo letters (Dvorak) or have a non-Latin group 0 (Russian,
+    /// Arabic) return `false` so combos fall back to the synthetic keymap and
+    /// restore the host keymap afterwards.
+    pub(crate) fn supports_combo_keys(&self, real_keys: &[evdev::Key]) -> bool {
+        for &key in real_keys {
+            let xkb_kc = u32::from(key.code()) + EVDEV_XKB_OFFSET;
+            let Some(&actual) = self.level0_syms.get(&xkb_kc) else {
+                return false;
+            };
+            if let Some(expected) = expected_combo_keysym(key) {
+                if actual != expected {
+                    return false;
+                }
+            } else if actual == xkb::keysyms::KEY_NoSymbol {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn locked_mask(&self, locks: crate::Locks, combo: bool) -> u32 {
+        let mut locked = 0;
+        if locks.num {
+            locked |= self.num_lock_mask;
+        }
+        if combo && locks.caps {
+            locked |= self.caps_lock_mask;
+        }
+        locked
+    }
+}
+
+/// Which keymap is currently uploaded on `self.vk`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadedKeymap {
+    /// No keymap has been uploaded yet.
+    None,
+    /// The compositor's own seat keymap at this version.
+    Host(u64),
+    /// Our synthetic permanent-ASCII + dynamic-AltGr keymap.
+    Synthetic,
+}
+
+/// State threaded through the Wayland event queue. Captures the seat's real
+/// keyboard keymap via `wl_keyboard.keymap` so our virtual keyboard can mirror
+/// it and avoid triggering keymap broadcasts on compositors like Hyprland.
+struct State {
+    wl_keyboard: Option<WlKeyboard>,
+    host_keymap: Option<HostKeymap>,
+    next_host_version: u64,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            wl_keyboard: None,
+            host_keymap: None,
+            next_host_version: 1,
+        }
+    }
+}
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
@@ -769,13 +948,78 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlSeat,
-        _event: <WlSeat as Proxy>::Event,
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let has_kbd = match capabilities {
+                WEnum::Value(caps) => caps.contains(wl_seat::Capability::Keyboard),
+                WEnum::Unknown(bits) => bits & u32::from(wl_seat::Capability::Keyboard) != 0,
+            };
+            if has_kbd && state.wl_keyboard.is_none() {
+                state.wl_keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlKeyboard,
+        event: wl_keyboard::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let wl_keyboard::Event::Keymap {
+            format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            fd,
+            size,
+        } = event
+        else {
+            return;
+        };
+
+        if size == 0 || size > MAX_HOST_KEYMAP_SIZE {
+            return;
+        }
+
+        // Read with `pread` at offset 0 so we never advance a shared open file
+        // description offset if the compositor hands the same fd to multiple
+        // clients (Hyprland reuses `m_xkbKeymapV1FD` across clients).
+        let file = std::fs::File::from(fd);
+        let mut buf = vec![0u8; size as usize];
+        if file.read_exact_at(&mut buf, 0).is_err() {
+            return;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        if buf.is_empty() || is_synthetic_whisrs_keymap(&buf) {
+            return;
+        }
+        if state
+            .host_keymap
+            .as_ref()
+            .is_some_and(|existing| existing.text == buf)
+        {
+            return;
+        }
+
+        let version = state.next_host_version;
+        if let Some(parsed) = HostKeymap::from_bytes(buf, version) {
+            state.next_host_version = version.saturating_add(1);
+            debug!(
+                "wayland-vk: captured host keymap v{version} ({} bytes)",
+                parsed.text.len()
+            );
+            state.host_keymap = Some(parsed);
+        }
     }
 }
 
@@ -811,19 +1055,21 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
 pub struct WaylandVkKeyboard {
     conn: Connection,
     queue: wayland_client::EventQueue<State>,
+    state: State,
     qh: QueueHandle<State>,
+    _seat: WlSeat,
     vk: ZwpVirtualKeyboardV1,
     /// Resolved key (keycode + level/modifier) for every character currently
-    /// typeable against the uploaded keymap. Always contains the full permanent
-    /// ASCII set plus any accumulated dynamic non-ASCII glyphs.
+    /// typeable against the uploaded synthetic keymap. Always contains the
+    /// full permanent ASCII set plus any accumulated dynamic non-ASCII glyphs.
     char_to_key: HashMap<char, CharKey>,
     /// Dynamic *non-ASCII* characters accumulated across `type_text` calls, in
     /// the first-seen order that determines their AltGr-slot assignment.
     /// Rebuilding the keymap from this slice yields stable keycodes, so we only
     /// re-upload when a genuinely new non-ASCII glyph appears.
     ordered_chars: Vec<char>,
-    /// `true` once a keymap has been uploaded for the current char set.
-    keymap_uploaded: bool,
+    /// Which keymap is currently live on `self.vk`.
+    uploaded: UploadedKeymap,
     /// Inter-event delay (mirrors the uinput backend's delay semantics).
     key_delay: Duration,
     /// Monotonically increasing millisecond timestamp for `key` events. The
@@ -852,9 +1098,10 @@ impl WaylandVkKeyboard {
         let (globals, mut queue) = registry_queue_init::<State>(&conn)
             .context("failed to initialise Wayland registry/globals")?;
         let qh = queue.handle();
-        let mut state = State;
+        let mut state = State::new();
 
-        // Bind the seat (version 1 is enough for create_virtual_keyboard).
+        // Bind the seat (version 1 is enough for get_keyboard and
+        // create_virtual_keyboard).
         let seat: WlSeat = globals
             .bind(&qh, 1..=1, ())
             .context("compositor exposes no wl_seat")?;
@@ -866,6 +1113,19 @@ impl WaylandVkKeyboard {
             .bind(&qh, 1..=1, ())
             .map_err(|_| anyhow!("compositor does not support zwp_virtual_keyboard_v1"))?;
 
+        // Query seat capabilities and capture the user's real keyboard keymap
+        // BEFORE creating our virtual keyboard, so `wl_keyboard.keymap` gives
+        // us the physical keyboard's keymap (on headless compositors with no
+        // physical keyboard yet, `wl_keyboard` stays None until one appears).
+        queue
+            .roundtrip(&mut state)
+            .context("seat capabilities roundtrip failed")?;
+        if state.wl_keyboard.is_some() {
+            queue
+                .roundtrip(&mut state)
+                .context("initial wl_keyboard keymap roundtrip failed")?;
+        }
+
         let vk = manager.create_virtual_keyboard(&seat, &qh, ());
 
         // Ensure the protocol objects are created server-side before use.
@@ -873,20 +1133,69 @@ impl WaylandVkKeyboard {
             .roundtrip(&mut state)
             .context("initial Wayland roundtrip failed")?;
 
-        debug!("wayland-vk virtual keyboard created");
+        debug!(
+            "wayland-vk virtual keyboard created (host keymap: {})",
+            state.host_keymap.is_some()
+        );
 
         Ok(Self {
             conn,
             queue,
+            state,
             qh,
+            _seat: seat,
             vk,
             char_to_key: HashMap::new(),
             ordered_chars: Vec::new(),
-            keymap_uploaded: false,
+            uploaded: UploadedKeymap::None,
             key_delay,
             time: 0,
             locks: crate::Locks::default(),
         })
+    }
+
+    /// Upload raw keymap bytes (without trailing NUL) to `self.vk`, flush and
+    /// roundtrip so the server has applied it, and optionally wait
+    /// [`KEYMAP_SETTLE`] before emitting keys against it.
+    fn upload_raw_keymap(&mut self, bytes: &[u8], settle: bool) -> anyhow::Result<()> {
+        let fd = create_keymap_fd(bytes)?;
+        let size = (bytes.len() + 1) as u32;
+
+        use std::os::fd::AsFd;
+        self.vk.keymap(KEYMAP_FORMAT_TEXT_V1, fd.as_fd(), size);
+
+        self.conn.flush().context("flush after keymap upload")?;
+        self.queue
+            .roundtrip(&mut self.state)
+            .context("roundtrip after keymap upload")?;
+
+        if settle {
+            std::thread::sleep(KEYMAP_SETTLE);
+        }
+        Ok(())
+    }
+
+    /// Ensure the compositor's host keymap (if captured) is uploaded on
+    /// `self.vk`. Returns the uploaded host keymap's modifier masks when
+    /// active, or `None` if no host keymap is available.
+    fn ensure_host_keymap(&mut self, settle: bool) -> anyhow::Result<Option<(u32, u32, u32)>> {
+        let Some((version, bytes, ctrl, shift, locked)) = self.state.host_keymap.as_ref().map(|h| {
+            (
+                h.version,
+                h.text.clone(),
+                h.ctrl_mask,
+                h.shift_mask,
+                h.locked_mask(self.locks, /* combo = */ true),
+            )
+        }) else {
+            return Ok(None);
+        };
+
+        if self.uploaded != UploadedKeymap::Host(version) {
+            self.upload_raw_keymap(&bytes, settle)?;
+            self.uploaded = UploadedKeymap::Host(version);
+        }
+        Ok(Some((ctrl, shift, locked)))
     }
 
     /// Build the keymap for the accumulated non-ASCII `chars`, upload it to the
@@ -910,29 +1219,11 @@ impl WaylandVkKeyboard {
     /// re-uploads at all.
     fn upload_keymap(&mut self, chars: &[char]) -> anyhow::Result<()> {
         let (keymap_str, map) = build_keymap_string(chars);
-
-        // Write the keymap (NUL-terminated, as XKB expects) to an fd. Prefer a
-        // memfd; the size reported to the compositor includes the trailing
-        // NUL.
         let bytes = keymap_str.into_bytes();
-        let fd = create_keymap_fd(&bytes)?;
-        let size = (bytes.len() + 1) as u32;
-
-        use std::os::fd::AsFd;
-        self.vk.keymap(KEYMAP_FORMAT_TEXT_V1, fd.as_fd(), size);
-
-        self.conn.flush().context("flush after keymap upload")?;
-        let mut state = State;
-        self.queue
-            .roundtrip(&mut state)
-            .context("roundtrip after keymap upload")?;
-
-        // Bounded settle so the uploaded keymap is live for key interpretation
-        // before we emit any key. See the doc comment above.
-        std::thread::sleep(KEYMAP_SETTLE);
+        self.upload_raw_keymap(&bytes, /* settle = */ true)?;
 
         self.char_to_key = map;
-        self.keymap_uploaded = true;
+        self.uploaded = UploadedKeymap::Synthetic;
         Ok(())
     }
 
@@ -1081,7 +1372,7 @@ impl WaylandVkKeyboard {
             // failed), the live keymap is some batch's, not the accumulated
             // set: the next call starts over.
             self.ordered_chars.clear();
-            self.keymap_uploaded = false;
+            self.uploaded = UploadedKeymap::None;
             return typed;
         }
 
@@ -1093,10 +1384,9 @@ impl WaylandVkKeyboard {
             .collect();
 
         if new_chars.is_empty() {
-            // Nothing new: reuse the existing keymap, no re-upload. (If no
-            // keymap has ever been uploaded — e.g. the very first delta, or text
-            // that is purely ASCII/`\n`/`\t` — upload once so the keys exist.)
-            if !self.keymap_uploaded {
+            // Nothing new: reuse the existing synthetic keymap if it is
+            // already live, otherwise upload it once so the keys exist.
+            if self.uploaded != UploadedKeymap::Synthetic {
                 let ordered = self.ordered_chars.clone();
                 self.upload_keymap(&ordered)?;
             }
@@ -1216,8 +1506,19 @@ impl KeyInjector for WaylandVkKeyboard {
 
     fn backspace(&mut self, count: usize) -> anyhow::Result<()> {
         // Ensure a keymap is present so the BackSpace base key resolves.
-        if !self.keymap_uploaded {
-            self.upload_keymap(&[])?;
+        // Prefer the host keymap if nothing has been uploaded yet and it maps
+        // KEY_BACKSPACE to BackSpace, avoiding unnecessary keymap switches.
+        if self.uploaded == UploadedKeymap::None {
+            let host_ok = self
+                .state
+                .host_keymap
+                .as_ref()
+                .is_some_and(|h| h.supports_combo_keys(&[evdev::Key::KEY_BACKSPACE]));
+            if host_ok {
+                self.ensure_host_keymap(/* settle = */ true)?;
+            } else {
+                self.upload_keymap(&[])?;
+            }
         }
         let backspace = u32::from(evdev::Key::KEY_BACKSPACE.code()) + 8;
         for _ in 0..count {
@@ -1231,30 +1532,78 @@ impl KeyInjector for WaylandVkKeyboard {
     /// Recognized modifier keys (Ctrl, Shift) are declared via
     /// `zwp_virtual_keyboard_v1.modifiers` — the same "wtype model" atomic
     /// mask declaration [`Self::tap_char_key`] uses — rather than pressed as
-    /// keycodes. Pressing a modifier keycode directly is not sufficient here:
-    /// our uploaded keymap only makes a key a *real* modifier via
-    /// `modifier_map`, and even then, propagating "held" state from a raw key
-    /// press to the level/combo interpretation the focused client uses can
-    /// lag the press (see [`Self::tap_char_key`]'s doc comment). Declaring the
-    /// mask directly is atomic and reliable. Any other keys in `keys` (e.g.
-    /// `KEY_V`) are tapped while the mask is held, in the order given.
+    /// keycodes.
+    ///
+    /// When the seat's real keymap ([`HostKeymap`]) maps all non-modifier keys
+    /// in the combo to the expected keysyms (true for US, US-intl, Brazilian,
+    /// German, etc.) and we are not already mid-typing on the synthetic keymap,
+    /// we upload the host keymap instead of our synthetic one. That keeps the
+    /// virtual keyboard's compiled keymap byte-identical to the user's physical
+    /// keyboard so compositors like Hyprland emit **no** `wl_keyboard.keymap`
+    /// broadcast on switch — eliminating the bare-keymap `xkb_state` reset
+    /// that otherwise turns Num Lock off on the user's next physical key.
     fn send_combo(&mut self, keys: &[evdev::Key]) -> anyhow::Result<()> {
-        if !self.keymap_uploaded {
-            self.upload_keymap(&[])?;
-        }
+        // Pick up any recent layout change (`wl_keyboard.keymap`) before
+        // deciding whether the host keymap covers this combo.
+        let _ = self.queue.roundtrip(&mut self.state);
 
         use evdev::Key;
-        let mut mask = 0u32;
+        let mut has_ctrl = false;
+        let mut has_shift = false;
         let mut real_keys = Vec::with_capacity(keys.len());
         for &key in keys {
             match key {
-                Key::KEY_LEFTCTRL | Key::KEY_RIGHTCTRL => mask |= CTRL_MOD_MASK,
-                Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT => mask |= SHIFT_MOD_MASK,
+                Key::KEY_LEFTCTRL | Key::KEY_RIGHTCTRL => has_ctrl = true,
+                Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT => has_shift = true,
                 other => real_keys.push(other),
             }
         }
 
-        let locked = self.locked_mask(/* combo = */ true);
+        // Stay on the synthetic keymap when already mid-typing (e.g.
+        // Shift+Enter between lines of `type_lines`); `finish_injection`
+        // restores the host keymap once the typing burst ends.
+        let use_host = self.uploaded != UploadedKeymap::Synthetic
+            && self
+                .state
+                .host_keymap
+                .as_ref()
+                .is_some_and(|h| h.supports_combo_keys(&real_keys));
+
+        let (ctrl_mask, shift_mask, locked) = if use_host {
+            match self.ensure_host_keymap(/* settle = */ true)? {
+                Some(masks) => masks,
+                None => {
+                    if self.uploaded != UploadedKeymap::Synthetic {
+                        let ordered = self.ordered_chars.clone();
+                        self.upload_keymap(&ordered)?;
+                    }
+                    (
+                        CTRL_MOD_MASK,
+                        SHIFT_MOD_MASK,
+                        self.locked_mask(/* combo = */ true),
+                    )
+                }
+            }
+        } else {
+            if self.uploaded != UploadedKeymap::Synthetic {
+                let ordered = self.ordered_chars.clone();
+                self.upload_keymap(&ordered)?;
+            }
+            (
+                CTRL_MOD_MASK,
+                SHIFT_MOD_MASK,
+                self.locked_mask(/* combo = */ true),
+            )
+        };
+
+        let mut mask = 0u32;
+        if has_ctrl {
+            mask |= ctrl_mask;
+        }
+        if has_shift {
+            mask |= shift_mask;
+        }
+
         if mask != 0 {
             self.set_modifiers(mask, locked)?;
         }
@@ -1283,6 +1632,29 @@ impl KeyInjector for WaylandVkKeyboard {
 
     fn set_locks(&mut self, locks: crate::Locks) {
         self.locks = locks;
+    }
+
+    /// If we uploaded our synthetic keymap during this injection (e.g.
+    /// `type_text`, or a combo fallback on a non-US layout), restore the
+    /// seat's real keymap and immediately follow it with `modifiers(0, 0,
+    /// locked, 0)`. That way the focused client receives the host keymap AND
+    /// the current Num Lock / Caps Lock state together, and the user's next
+    /// physical keypress hits Hyprland's `keymap == m_lastKeymap` fast path
+    /// without resetting `xkb_state`.
+    fn finish_injection(&mut self) -> anyhow::Result<()> {
+        if self.uploaded != UploadedKeymap::Synthetic {
+            return Ok(());
+        }
+        if let Some((_, _, locked)) = self.ensure_host_keymap(/* settle = */ false)? {
+            self.vk.modifiers(0, 0, locked, 0);
+            self.conn
+                .flush()
+                .context("flush after restoring host keymap modifiers")?;
+            self.queue
+                .roundtrip(&mut self.state)
+                .context("roundtrip after restoring host keymap modifiers")?;
+        }
+        Ok(())
     }
 }
 
@@ -1367,17 +1739,155 @@ mod tests {
 
     /// On a real Wayland session: a lone Shift from the virtual keyboard, with
     /// Num Lock told on or off by `WHISRS_VK_NUM` (`1`, the default, or `0`).
-    /// Look at the compositor's view and the keyboard's LED afterwards
-    /// (`hyprctl devices -j`): with `1` Num Lock stays on, with `0` it shows
-    /// the bug the locks fix. Ignored: it sends a key to the focused window.
+    /// Also attaches a passive `wl_keyboard` observer (no window, no focus
+    /// stolen) and asserts that sending the combo triggers **zero**
+    /// `wl_keyboard.keymap` broadcasts on compositors that dedup identical
+    /// keymaps (Hyprland). Ignored: it sends a Shift tap to a live Wayland
+    /// session.
     #[test]
     #[ignore = "sends a Shift tap to the focused window of a Wayland session"]
     fn lone_shift_on_a_wayland_session() {
+        struct Observer {
+            kbd: Option<WlKeyboard>,
+            keymap_events: usize,
+        }
+        impl Dispatch<WlRegistry, GlobalListContents> for Observer {
+            fn event(
+                _: &mut Self,
+                _: &WlRegistry,
+                _: <WlRegistry as Proxy>::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for Observer {
+            fn event(
+                obs: &mut Self,
+                seat: &WlSeat,
+                event: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities { capabilities } = event {
+                    let has_kbd = match capabilities {
+                        WEnum::Value(c) => c.contains(wl_seat::Capability::Keyboard),
+                        WEnum::Unknown(b) => b & u32::from(wl_seat::Capability::Keyboard) != 0,
+                    };
+                    if has_kbd && obs.kbd.is_none() {
+                        obs.kbd = Some(seat.get_keyboard(qh, ()));
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlKeyboard, ()> for Observer {
+            fn event(
+                obs: &mut Self,
+                _: &WlKeyboard,
+                event: wl_keyboard::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_keyboard::Event::Keymap { .. } = event {
+                    obs.keymap_events += 1;
+                }
+            }
+        }
+
+        let obs_conn = Connection::connect_to_env().unwrap();
+        let (obs_globals, mut obs_queue) = registry_queue_init::<Observer>(&obs_conn).unwrap();
+        let obs_qh = obs_queue.handle();
+        let mut obs = Observer {
+            kbd: None,
+            keymap_events: 0,
+        };
+        let _obs_seat: WlSeat = obs_globals.bind(&obs_qh, 1..=1, ()).unwrap();
+        obs_queue.roundtrip(&mut obs).unwrap();
+        obs_queue.roundtrip(&mut obs).unwrap();
+        assert!(obs.keymap_events >= 1, "observer should receive initial keymap");
+        obs.keymap_events = 0;
+
         let num = std::env::var("WHISRS_VK_NUM").map_or(true, |v| v != "0");
         let mut keyboard = WaylandVkKeyboard::new(Duration::from_millis(5)).unwrap();
+        assert!(
+            keyboard.state.host_keymap.is_some(),
+            "expected WaylandVkKeyboard to capture host keymap on live session"
+        );
         keyboard.set_locks(crate::Locks { num, caps: false });
         keyboard.send_combo(&[evdev::Key::KEY_LEFTSHIFT]).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        keyboard.finish_injection().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        obs_queue.roundtrip(&mut obs).unwrap();
+        assert_eq!(
+            obs.keymap_events, 0,
+            "host-keymap combo must not broadcast wl_keyboard.keymap to clients"
+        );
+    }
+
+    #[test]
+    fn synthetic_whisrs_keymap_marker_survives_xkb_roundtrip() {
+        let (keymap_str, _) = build_keymap_string(&['é']);
+        assert!(is_synthetic_whisrs_keymap(keymap_str.as_bytes()));
+        let compiled = compile(&keymap_str);
+        let reserialized = compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        assert!(
+            is_synthetic_whisrs_keymap(reserialized.as_bytes()),
+            "reserialized synthetic keymap must still be recognized as whisrs's own"
+        );
+    }
+
+    #[test]
+    fn host_keymap_supports_combos_on_us_and_us_intl_and_rejects_dvorak_and_ru() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let build_host = |layout: &str, variant: &str| -> HostKeymap {
+            let km = xkb::Keymap::new_from_names(
+                &ctx,
+                "",
+                "",
+                layout,
+                variant,
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap_or_else(|| panic!("failed to build xkb keymap {layout}({variant})"));
+            let s = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+            assert!(!is_synthetic_whisrs_keymap(s.as_bytes()));
+            HostKeymap::from_bytes(s.into_bytes(), 1).expect("HostKeymap::from_bytes")
+        };
+
+        for (layout, variant) in [("us", ""), ("us", "intl"), ("br", ""), ("de", "")] {
+            let host = build_host(layout, variant);
+            assert!(
+                host.supports_combo_keys(&[evdev::Key::KEY_V]),
+                "{layout}({variant}) should support Ctrl+V on host keymap"
+            );
+            assert!(
+                host.supports_combo_keys(&[
+                    evdev::Key::KEY_A,
+                    evdev::Key::KEY_K,
+                    evdev::Key::KEY_ENTER,
+                    evdev::Key::KEY_BACKSPACE,
+                ]),
+                "{layout}({variant}) should support standard combo keys on host keymap"
+            );
+            assert_eq!(host.ctrl_mask, CTRL_MOD_MASK);
+            assert_eq!(host.shift_mask, SHIFT_MOD_MASK);
+            assert_eq!(host.num_lock_mask, NUM_LOCK_MOD_MASK);
+            assert_eq!(host.caps_lock_mask, CAPS_LOCK_MOD_MASK);
+        }
+
+        // Dvorak moves `v` off KEY_V, and Russian has Cyrillic at group 0:
+        // both must reject KEY_V so combos fall back to the synthetic keymap
+        // (and restore the host keymap in `finish_injection`).
+        let dvorak = build_host("us", "dvorak");
+        assert!(!dvorak.supports_combo_keys(&[evdev::Key::KEY_V]));
+
+        let ru = build_host("ru", "");
+        assert!(!ru.supports_combo_keys(&[evdev::Key::KEY_V]));
     }
 
     /// Compile a keymap string into an `xkb::Keymap`, panicking with the source

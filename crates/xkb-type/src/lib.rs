@@ -175,6 +175,19 @@ pub trait KeyInjector: Send {
     /// the compositor and the focused window that Num Lock went off. The
     /// default does nothing: a kernel device (uinput) has no such state.
     fn set_locks(&mut self, _locks: Locks) {}
+
+    /// Called once a typing or combo injection burst is complete.
+    ///
+    /// A backend that temporarily uploaded a synthetic keymap (the Wayland
+    /// virtual keyboard during `type_text`, or a combo fallback on a non-US
+    /// layout) restores the seat's real keymap and lock modifiers here. That
+    /// prevents compositors (notably Hyprland) from sending a bare
+    /// `wl_keyboard.keymap` without `wl_keyboard.modifiers` when the user next
+    /// presses a key on their physical keyboard, which would otherwise reset
+    /// the focused client's `xkb_state` and turn Num Lock off.
+    fn finish_injection(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// The lock keys of the user's keyboard, see [`KeyInjector::set_locks`].
