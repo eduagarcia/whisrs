@@ -777,7 +777,10 @@ fn expected_combo_keysym(key: evdev::Key) -> Option<u32> {
             return Some(sym.raw());
         }
     }
-    if let Some(&(_, l0, _)) = PERMANENT_ASCII_KEYS.iter().find(|&&(kc, _, _)| kc == xkb_kc) {
+    if let Some(&(_, l0, _)) = PERMANENT_ASCII_KEYS
+        .iter()
+        .find(|&&(kc, _, _)| kc == xkb_kc)
+    {
         let sym = xkb::keysym_from_name(l0, xkb::KEYSYM_NO_FLAGS);
         if sym != xkb::keysyms::KEY_NoSymbol.into() {
             return Some(sym.raw());
@@ -1179,15 +1182,17 @@ impl WaylandVkKeyboard {
     /// `self.vk`. Returns the uploaded host keymap's modifier masks when
     /// active, or `None` if no host keymap is available.
     fn ensure_host_keymap(&mut self, settle: bool) -> anyhow::Result<Option<(u32, u32, u32)>> {
-        let Some((version, bytes, ctrl, shift, locked)) = self.state.host_keymap.as_ref().map(|h| {
-            (
-                h.version,
-                h.text.clone(),
-                h.ctrl_mask,
-                h.shift_mask,
-                h.locked_mask(self.locks, /* combo = */ true),
-            )
-        }) else {
+        let Some((version, bytes, ctrl, shift, locked)) =
+            self.state.host_keymap.as_ref().map(|h| {
+                (
+                    h.version,
+                    h.text.clone(),
+                    h.ctrl_mask,
+                    h.shift_mask,
+                    h.locked_mask(self.locks, /* combo = */ true),
+                )
+            })
+        else {
             return Ok(None);
         };
 
@@ -1807,7 +1812,10 @@ mod tests {
         let _obs_seat: WlSeat = obs_globals.bind(&obs_qh, 1..=1, ()).unwrap();
         obs_queue.roundtrip(&mut obs).unwrap();
         obs_queue.roundtrip(&mut obs).unwrap();
-        assert!(obs.keymap_events >= 1, "observer should receive initial keymap");
+        assert!(
+            obs.keymap_events >= 1,
+            "observer should receive initial keymap"
+        );
         obs.keymap_events = 0;
 
         let num = std::env::var("WHISRS_VK_NUM").map_or(true, |v| v != "0");

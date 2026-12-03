@@ -53,9 +53,9 @@ use xkb_type::ClipboardBackend;
 use crate::context::{DaemonContext, DaemonState, StateBus};
 use crate::factory::get_model_for_backend;
 use crate::injection::{
-    deliver_streaming_delta, finish_streaming_injection, fold_line_breaks_at_terminal,
-    inject_text, is_terminal_window, notify_copied_for_held_modifier, sanitize_for_injection,
-    Injection, KeystrokeSettings, ModifierWaitTracker, StreamingDelivery,
+    deliver_streaming_delta, finish_streaming_injection, fold_line_breaks_at_terminal, inject_text,
+    is_terminal_window, notify_copied_for_held_modifier, sanitize_for_injection, Injection,
+    KeystrokeSettings, ModifierWaitTracker, StreamingDelivery,
 };
 use crate::notify::{send_notification, truncate_preview};
 
